@@ -4,6 +4,7 @@
 // ──────────────────────────────────────────────
 
 const axios = require("axios");
+const https = require("https");
 const { adicionarEntrada, calcularResumo } = require("./financeiro");
 
 const TOKEN        = process.env.TELEGRAM_BOT_TOKEN;
@@ -49,13 +50,36 @@ function parsearMensagem(texto) {
   return { valores, categoria };
 }
 
+// Só IPv4: quando a conexão falha em IPv6 e IPv4 juntos, o Node devolve um
+// AggregateError com `message` VAZIO — foi o "Erro ao registrar:" sem
+// motivo de 28/12/2026.
+const agenteTelegram = new https.Agent({ family: 4 });
+const ESPERAS_MS = [1000, 3000];
+
+// Erro de rede pode vir sem message; o code (ETIMEDOUT...) diz o que houve.
+function motivo(e) {
+  return e.message || e.code || e.name || "erro desconhecido";
+}
+
+// Falha de rede, 429 e 5xx são passageiros (sobretudo com o Render recém-
+// acordado): tenta de novo. Outro 4xx é erro nosso, e repetir não muda.
 async function enviar(chatId, texto) {
   if (!TOKEN) throw new Error("TELEGRAM_BOT_TOKEN não configurado");
-  await axios.post(`${BASE()}/sendMessage`, {
-    chat_id:    chatId,
-    text:       texto,
-    parse_mode: "Markdown",
-  });
+  for (let tentativa = 0; ; tentativa++) {
+    try {
+      await axios.post(`${BASE()}/sendMessage`, {
+        chat_id:    chatId,
+        text:       texto,
+        parse_mode: "Markdown",
+      }, { httpsAgent: agenteTelegram, timeout: 15000 });
+      return;
+    } catch (e) {
+      const status = e.response?.status;
+      const passageiro = !status || status === 429 || status >= 500;
+      if (!passageiro || tentativa >= ESPERAS_MS.length) throw e;
+      await new Promise((ok) => setTimeout(ok, ESPERAS_MS[tentativa]));
+    }
+  }
 }
 
 // Datas sempre no fuso de Fortaleza. O Render roda em UTC: depois das 21h
@@ -64,8 +88,12 @@ async function enviar(chatId, texto) {
 // que fez o webhook lançar 32% dos pedidos no dia errado.
 const TZ_BR = "America/Fortaleza";
 
+function dataBR(quando) {
+  return quando.toLocaleDateString("en-CA", { timeZone: TZ_BR });
+}
+
 function hojeBR() {
-  return new Date().toLocaleDateString("en-CA", { timeZone: TZ_BR });
+  return dataBR(new Date());
 }
 
 // Aceita vazio (hoje), DD/MM e DD/MM/AAAA. Devolve YYYY-MM-DD, ou null se
@@ -214,9 +242,16 @@ async function processarMensagem(msg) {
     return;
   }
 
-  const hoje = new Date().toISOString().slice(0, 10);
-  let total = 0;
+  // O dia do gasto é o de quando a mensagem foi ENVIADA (msg.date, em
+  // segundos), não o de quando chegou aqui: com o Render dormindo ela pode
+  // esperar horas na fila do Telegram e virar o dia.
+  const data = msg.date ? dataBR(new Date(msg.date * 1000)) : hojeBR();
+  const reais = (v) => `R$${v.toFixed(2).replace(".", ",")}`;
+  const gravados = [];
 
+  // Gravar e confirmar são separados de propósito. Juntos no mesmo try, uma
+  // falha ao mandar a confirmação saía como "Erro ao registrar" com o gasto
+  // já no banco — e quem lê isso manda de novo e duplica a despesa.
   try {
     for (const valor of valores) {
       await adicionarEntrada({
@@ -224,25 +259,31 @@ async function processarMensagem(msg) {
         valor,
         categoria,
         descricao: "Via Telegram",
-        data:      hoje,
+        data,
       });
-      total += valor;
+      gravados.push(valor);
     }
-
-    const qtd = valores.length;
-    const detalhes = valores.length > 1
-      ? `\n📋 Valores: ${valores.map(v => `R$${v.toFixed(2).replace(".", ",")}`).join(" + ")}`
+  } catch (e) {
+    console.error("❌ Gasto via Telegram:", motivo(e));
+    const parcial = gravados.length
+      ? `\n⚠️ Já entraram: ${gravados.map(reais).join(" + ")}. Mande só o que faltou.`
       : "";
+    await enviar(chatId, `❌ Erro ao registrar: ${motivo(e)}${parcial}`);
+    return;
+  }
 
+  const qtd = gravados.length;
+  const total = gravados.reduce((a, b) => a + b, 0);
+  try {
     await enviar(chatId, [
       `✅ *${qtd} gasto${qtd > 1 ? "s" : ""} registrado${qtd > 1 ? "s" : ""}*`,
-      `💸 Total: *R$${total.toFixed(2).replace(".", ",")}*`,
+      `💸 Total: *${reais(total)}*`,
       `📂 Categoria: ${categoria}`,
-      detalhes,
+      `📅 Data: ${formatarBR(data)}`,
+      qtd > 1 ? `📋 Valores: ${gravados.map(reais).join(" + ")}` : "",
     ].filter(Boolean).join("\n"));
-
   } catch (e) {
-    await enviar(chatId, `❌ Erro ao registrar: ${e.message}`);
+    console.error(`⚠️  Gasto gravado (${reais(total)}), mas a confirmação não saiu:`, motivo(e));
   }
 }
 
